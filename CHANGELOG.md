@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Loopndroll-style per-project continuation modes for the WhatsApp controller bridge: `off`, `infinite`, `await`, and `checks`.
+- A loop-policy core plus completion-check runner so the bridge can decide whether to stop, wait for a reply, or continue automatically after terminal Codex runs.
+
+### Changed
+
+- Bridge help and status output now expose the active loop mode for each project scope.
+- When a project run ends with no queued human follow-up waiting, the bridge can continue the same Codex session automatically according to the configured loop mode.
+
 ## [0.4.3] - 2026-03-30
 
 ### Fixed

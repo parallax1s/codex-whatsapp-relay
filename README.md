@@ -17,6 +17,7 @@ The controller bridge is now project-aware. One chat can keep `api` busy, switch
 - target a different project with a one-off prompt while staying in your current project
 - jump between saved Codex sessions inside one project
 - approve, deny, stop, or lower permissions from WhatsApp
+- keep a project running with loop modes like infinite, await reply, or completion checks
 - talk to Codex with voice notes and get local voice-note replies back
 - resume the same work later in your terminal with `codex resume`
 
@@ -142,6 +143,22 @@ Session control:
 - `/status` or `/st [project]` to inspect the active project session or another project's session, including the live run status and latest progress preview while a run is active
 
 If you send another normal prompt while that same project or `/btw` scope is already busy, the relay now queues it, acknowledges that it was queued, and automatically runs it after the current task finishes unless you explicitly stop the active run. Stopping a scope also clears that scope's queued follow-ups so stale prompts do not linger.
+
+Loop modes:
+
+- `/mode` to inspect the current loop mode for the active project
+- `/mode off` to let Codex stop normally after a run finishes
+- `/mode infinite` to automatically continue the same project session when no queued human follow-up is waiting
+- `/mode await` to stop and wait for the next WhatsApp reply before continuing
+- `/mode checks` to run configured completion-check commands and continue only when they fail
+- `/mode <project> <off|infinite|await|checks>` to target another configured project without switching away
+
+When a project run reaches a terminal state and no queued human follow-up is waiting, the bridge evaluates the configured loop mode for that project:
+
+- `off`: stop normally
+- `infinite`: send the default continue prompt back into the same Codex session
+- `await`: keep the project idle until you send the next WhatsApp reply
+- `checks`: run completion-check commands in the project workspace and continue only when they fail
 
 Permissions and approvals:
 
