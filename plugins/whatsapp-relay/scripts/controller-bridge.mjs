@@ -19,6 +19,7 @@ import {
   resolveConfiguredProjectSelection,
   resolveProjectReference
 } from "./controller-projects.mjs";
+import { runCompletionChecks } from "./completion-check-runner.mjs";
 import {
   defaultPermissionLevel,
   normalizePermissionLevel,
@@ -26,6 +27,7 @@ import {
   permissionLevelHelpList,
   resolvePermissionLevel
 } from "./controller-permissions.mjs";
+import { evaluateLoopPolicy } from "./loop-policy.mjs";
 import { drainControllerCommands } from "./controller-outbox.mjs";
 import { ControllerStateStore, defaultProjectSession } from "./controller-state.mjs";
 import { extractAudioMessage, extractMessageText, extractMessageType } from "./store.mjs";
@@ -174,6 +176,17 @@ function compactRunPreview(value, limit = ACTIVE_RUN_PREVIEW_LIMIT) {
     .replace(/\s+/g, " ")
     .trim();
   return text ? text.slice(0, limit) : null;
+}
+
+function summarizeFailedChecks(results = []) {
+  return results
+    .filter((result) => !result.passed)
+    .map((result) => ({
+      command: result.command,
+      passed: false,
+      exitCode: result.exitCode,
+      summary: result.summary
+    }));
 }
 
 function buildActiveRunStatusLines(activeRun) {
@@ -1473,6 +1486,21 @@ export class WhatsAppControllerBridge {
     });
   }
 
+  getProjectLoopSettings(phoneKey, projectAlias) {
+    const { project, session } = this.getProjectSession(phoneKey, projectAlias);
+    return {
+      project,
+      mode: session.loopMode ?? "off",
+      defaultPrompt:
+        session.loopModePrompt ??
+        "Continue the work until it is actually done. Do not stop early.",
+      completionChecks: Array.isArray(session.completionChecks)
+        ? session.completionChecks
+        : [],
+      awaitingReply: session.awaitingReply === true
+    };
+  }
+
   projectRun(phoneKey, projectAlias) {
     return this.activeRuns.get(projectRunKey(phoneKey, projectAlias));
   }
@@ -1750,6 +1778,133 @@ export class WhatsAppControllerBridge {
           : `Running your queued follow-up in ${project.alias} now.`
     });
     return true;
+  }
+
+  async handleLoopModeAfterTerminalRun({
+    phoneKey,
+    remoteJid,
+    label,
+    scopeType = "project",
+    projectAlias = null,
+    terminalSummary = null
+  }) {
+    if (scopeType !== "project") {
+      return false;
+    }
+
+    const project = resolveConfiguredProject(
+      this.configStore.data,
+      projectAlias ?? this.getActiveProject(phoneKey).alias
+    );
+
+    const queuedRan = await this.runNextQueuedPrompt({
+      phoneKey,
+      remoteJid,
+      label,
+      scopeType,
+      projectAlias: project.alias
+    });
+    if (queuedRan) {
+      return true;
+    }
+
+    const loopSettings = this.getProjectLoopSettings(phoneKey, project.alias);
+    let checksPassed = true;
+    let failedChecks = [];
+
+    if (loopSettings.mode === "checks" && loopSettings.completionChecks.length > 0) {
+      const checkResult = await runCompletionChecks({
+        cwd: project.workspace,
+        commands: loopSettings.completionChecks
+      });
+      checksPassed = checkResult.passed;
+      failedChecks = summarizeFailedChecks(checkResult.results);
+    }
+
+    const decision = evaluateLoopPolicy({
+      mode: loopSettings.mode,
+      defaultPrompt: loopSettings.defaultPrompt,
+      checksPassed,
+      failedChecks
+    });
+
+    switch (decision.action) {
+      case "wait_for_reply":
+        await this.upsertProjectSession(phoneKey, project.alias, {
+          projectPatch: {
+            awaitingReply: true,
+            lastDecision: "wait_for_reply"
+          }
+        });
+        await this.sendReply(
+          remoteJid,
+          joinMessageSections(
+            terminalSummary,
+            `Project ${project.alias} is waiting for your next reply before continuing.`
+          )
+        );
+        return true;
+      case "continue_with_prompt":
+        await this.upsertProjectSession(phoneKey, project.alias, {
+          projectPatch: {
+            awaitingReply: false,
+            lastDecision: "continue_with_prompt"
+          }
+        });
+        await this.sendReply(remoteJid, terminalSummary);
+        await this.runPrompt({
+          phoneKey,
+          remoteJid,
+          prompt: decision.prompt,
+          forceNewThread: false,
+          label,
+          scopeType: "project",
+          projectAlias: project.alias,
+          statusPrelude: `Loop mode ${loopSettings.mode} is continuing project ${project.alias}.`
+        });
+        return true;
+      case "report_check_failures_and_continue":
+        await this.upsertProjectSession(phoneKey, project.alias, {
+          projectPatch: {
+            awaitingReply: false,
+            lastDecision: "report_check_failures_and_continue"
+          }
+        });
+        await this.sendReply(
+          remoteJid,
+          joinMessageSections(
+            terminalSummary,
+            [
+              "Completion checks failed:",
+              ...failedChecks.map(
+                (item) =>
+                  `- ${item.command} (exit ${item.exitCode}): ${item.summary ?? "failed"}`
+              )
+            ].join("\n")
+          )
+        );
+        await this.runPrompt({
+          phoneKey,
+          remoteJid,
+          prompt: `${decision.prompt}\n\nCompletion check failures:\n${failedChecks
+            .map((item) => `- ${item.command}: ${item.summary ?? "failed"}`)
+            .join("\n")}`,
+          forceNewThread: false,
+          label,
+          scopeType: "project",
+          projectAlias: project.alias,
+          statusPrelude: `Loop mode checks is continuing project ${project.alias}.`
+        });
+        return true;
+      default:
+        await this.upsertProjectSession(phoneKey, project.alias, {
+          projectPatch: {
+            awaitingReply: false,
+            lastDecision: "stop"
+          }
+        });
+        return false;
+    }
   }
 
   async ensureProject(spec, { phoneKey = null } = {}) {
@@ -3550,6 +3705,7 @@ export class WhatsAppControllerBridge {
         projectPatch: {
           permissionLevel,
           pendingPermissionConfirmation: null,
+          awaitingReply: false,
           lastPromptAt: new Date().toISOString(),
           lastPromptText: prompt,
           lastPromptVoiceReply: activeVoiceReply.enabled ? activeVoiceReply : null,
@@ -3604,6 +3760,7 @@ export class WhatsAppControllerBridge {
           projectPatch: {
             threadId: result.threadId,
             pendingApproval: null,
+            lastTerminalRunId: result.threadId ?? null,
             lastReplyAt: new Date().toISOString(),
             lastReplyPreview: replyText.slice(0, 200),
             lastReplyVoiceReply: currentVoiceReply.enabled ? currentVoiceReply : null
@@ -3621,6 +3778,18 @@ export class WhatsAppControllerBridge {
           }
         });
       }
+
+      const terminalSummary =
+        scopeType === "btw"
+          ? replyText
+          : joinMessageSections(
+              formatProjectRunReplyPrefix({
+                projectAlias: project.alias,
+                threadId: result.threadId,
+                activeProjectAlias: this.getActiveProject(phoneKey).alias
+              }),
+              replyText
+            );
 
       if (currentVoiceReply.enabled) {
         try {
@@ -3653,20 +3822,38 @@ export class WhatsAppControllerBridge {
             remoteJid,
             `Failed to generate the voice reply locally with ${DEFAULT_TTS_PROVIDER}: ${error.message}`
           );
-          await this.sendReply(
-            remoteJid,
-            scopeType === "btw"
-              ? replyText
-              : joinMessageSections(
-                  formatProjectRunReplyPrefix({
-                    projectAlias: project.alias,
-                    threadId: result.threadId,
-                    activeProjectAlias: this.getActiveProject(phoneKey).alias
-                  }),
-                  replyText
-                )
-          );
+          await this.sendReply(remoteJid, terminalSummary);
         }
+        const continued = await this.handleLoopModeAfterTerminalRun({
+          phoneKey,
+          remoteJid,
+          label,
+          scopeType,
+          projectAlias: project.alias,
+          terminalSummary
+        });
+        if (!continued) {
+          await this.runNextQueuedPrompt({
+            phoneKey,
+            remoteJid,
+            label,
+            scopeType,
+            projectAlias: project.alias
+          });
+        }
+        return;
+      }
+
+      const continued = await this.handleLoopModeAfterTerminalRun({
+        phoneKey,
+        remoteJid,
+        label,
+        scopeType,
+        projectAlias: project.alias,
+        terminalSummary
+      });
+      if (!continued) {
+        await this.sendReply(remoteJid, terminalSummary);
         await this.runNextQueuedPrompt({
           phoneKey,
           remoteJid,
@@ -3674,29 +3861,7 @@ export class WhatsAppControllerBridge {
           scopeType,
           projectAlias: project.alias
         });
-        return;
       }
-
-      await this.sendReply(
-        remoteJid,
-        scopeType === "btw"
-          ? replyText
-          : joinMessageSections(
-              formatProjectRunReplyPrefix({
-                projectAlias: project.alias,
-                threadId: result.threadId,
-                activeProjectAlias: this.getActiveProject(phoneKey).alias
-              }),
-              replyText
-            )
-      );
-      await this.runNextQueuedPrompt({
-        phoneKey,
-        remoteJid,
-        label,
-        scopeType,
-        projectAlias: project.alias
-      });
     } catch (error) {
       this.activeRuns.delete(runKey);
       if (activeRun.cancelled) {

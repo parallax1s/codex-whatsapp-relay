@@ -764,6 +764,188 @@ test("handleLoopModeCommand persists project loop mode and reports the change", 
   }
 });
 
+test("handleLoopModeAfterTerminalRun continues automatically in infinite mode", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "loop-mode-infinite-"));
+  const filePath = path.join(tempDir, "controller-state.json");
+
+  try {
+    const stateStore = new ControllerStateStore(filePath);
+    await stateStore.load();
+    await stateStore.upsertSession("123", {
+      phoneKey: "123",
+      activeProject: "alpha-app",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      projects: {
+        "alpha-app": {
+          threadId: "thread-backend",
+          loopMode: "infinite",
+          loopModePrompt: "keep working"
+        }
+      }
+    });
+
+    const bridge = new WhatsAppControllerBridge({
+      runtime: {},
+      configStore: {
+        data: {
+          defaultProject: "alpha-app",
+          permissionLevel: "workspace-write",
+          projects: [{ alias: "alpha-app", workspace: tempDir }]
+        }
+      },
+      stateStore
+    });
+
+    const replies = [];
+    const reruns = [];
+    bridge.sendReply = async (_remoteJid, text) => {
+      replies.push(text);
+    };
+    bridge.runPrompt = async (args) => {
+      reruns.push(args);
+    };
+
+    const continued = await bridge.handleLoopModeAfterTerminalRun({
+      phoneKey: "123",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      scopeType: "project",
+      projectAlias: "alpha-app",
+      terminalSummary: "Completed project alpha-app."
+    });
+
+    assert.equal(continued, true);
+    assert.equal(replies[0], "Completed project alpha-app.");
+    assert.equal(reruns[0].prompt, "keep working");
+    assert.equal(stateStore.getSession("123").projects["alpha-app"].lastDecision, "continue_with_prompt");
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("handleLoopModeAfterTerminalRun marks await mode and does not auto-rerun", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "loop-mode-await-"));
+  const filePath = path.join(tempDir, "controller-state.json");
+
+  try {
+    const stateStore = new ControllerStateStore(filePath);
+    await stateStore.load();
+    await stateStore.upsertSession("123", {
+      phoneKey: "123",
+      activeProject: "alpha-app",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      projects: {
+        "alpha-app": {
+          threadId: "thread-backend",
+          loopMode: "await"
+        }
+      }
+    });
+
+    const bridge = new WhatsAppControllerBridge({
+      runtime: {},
+      configStore: {
+        data: {
+          defaultProject: "alpha-app",
+          permissionLevel: "workspace-write",
+          projects: [{ alias: "alpha-app", workspace: tempDir }]
+        }
+      },
+      stateStore
+    });
+
+    const replies = [];
+    bridge.sendReply = async (_remoteJid, text) => {
+      replies.push(text);
+    };
+    bridge.runPrompt = async () => {
+      throw new Error("await mode should not auto-rerun");
+    };
+
+    const continued = await bridge.handleLoopModeAfterTerminalRun({
+      phoneKey: "123",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      scopeType: "project",
+      projectAlias: "alpha-app",
+      terminalSummary: "Completed project alpha-app."
+    });
+
+    assert.equal(continued, true);
+    assert.match(replies[0], /waiting for your next reply/);
+    assert.equal(stateStore.getSession("123").projects["alpha-app"].awaitingReply, true);
+    assert.equal(stateStore.getSession("123").projects["alpha-app"].lastDecision, "wait_for_reply");
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("handleLoopModeAfterTerminalRun reruns failed completion checks", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "loop-mode-checks-"));
+  const filePath = path.join(tempDir, "controller-state.json");
+
+  try {
+    const stateStore = new ControllerStateStore(filePath);
+    await stateStore.load();
+    await stateStore.upsertSession("123", {
+      phoneKey: "123",
+      activeProject: "alpha-app",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      projects: {
+        "alpha-app": {
+          threadId: "thread-backend",
+          loopMode: "checks",
+          loopModePrompt: "fix the failing checks",
+          completionChecks: ["node -e \"console.error('boom failure line'); process.exit(3)\""]
+        }
+      }
+    });
+
+    const bridge = new WhatsAppControllerBridge({
+      runtime: {},
+      configStore: {
+        data: {
+          defaultProject: "alpha-app",
+          permissionLevel: "workspace-write",
+          projects: [{ alias: "alpha-app", workspace: tempDir }]
+        }
+      },
+      stateStore
+    });
+
+    const replies = [];
+    const reruns = [];
+    bridge.sendReply = async (_remoteJid, text) => {
+      replies.push(text);
+    };
+    bridge.runPrompt = async (args) => {
+      reruns.push(args);
+    };
+
+    const continued = await bridge.handleLoopModeAfterTerminalRun({
+      phoneKey: "123",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      scopeType: "project",
+      projectAlias: "alpha-app",
+      terminalSummary: "Completed project alpha-app."
+    });
+
+    assert.equal(continued, true);
+    assert.match(replies[0], /Completion checks failed/);
+    assert.match(reruns[0].prompt, /boom failure line/);
+    assert.equal(
+      stateStore.getSession("123").projects["alpha-app"].lastDecision,
+      "report_check_failures_and_continue"
+    );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 test("extractOneShotVoiceReplyRequest pulls a one-off spoken reply directive out of text", () => {
   assert.deepEqual(
     extractOneShotVoiceReplyRequest(
