@@ -95,6 +95,7 @@ const COMMAND_ALIASES = new Map([
   ["ww", "permissionShortcut"],
   ["dfa", "permissionShortcut"],
   ["voice", "voice"],
+  ["mode", "mode"],
   ["sessions", "sessions"],
   ["threads", "sessions"],
   ["ls", "sessions"],
@@ -334,6 +335,7 @@ function helpText() {
     "/sessions or /ls [project] -> list recent Codex threads for a project with /1, /2, ... shortcuts",
     "/session [project] <n|thread-id-prefix>, /connect <...>, /c <...>, or /1 -> switch this chat to another Codex thread inside a project",
     "/permissions or /p [project] [ro|ww|dfa] -> inspect or change read-only, workspace-write, or danger-full-access",
+    "/mode [project] [off|infinite|await|checks] -> inspect or change continuation mode",
     "/ro, /ww, /dfa -> quick permission switch for the active project",
     "/voice [status|on|off] [1x|2x] -> inspect or change voice reply mode for this chat",
     "/approve or /a [project|btw] [session] -> approve the pending action once or for this session",
@@ -670,6 +672,8 @@ export function parseIncomingCommand(text, captureAllDirectMessages) {
       }
       case "voice":
         return { type: "voiceReplySettings", payload };
+      case "mode":
+        return { type: "loopMode", payload };
       case "sessions":
         return { type: "sessions", payload };
       case "connect":
@@ -1258,6 +1262,34 @@ function parseProjectTargetPayload(payload, config) {
           projectAlias: null,
           targetType: "unknown"
         };
+}
+
+function parseLoopModePayload(payload, config) {
+  const trimmed = String(payload ?? "").trim();
+  if (!trimmed) {
+    return { projectAlias: null, mode: null };
+  }
+
+  const parts = trimmed.split(/\s+/);
+  const last = parts.at(-1)?.toLowerCase() ?? "";
+  const validModes = new Set(["off", "infinite", "await", "checks"]);
+  if (validModes.has(last)) {
+    const projectToken = parts.slice(0, -1).join(" ").trim();
+    if (!projectToken) {
+      return { projectAlias: null, mode: last };
+    }
+    const target = parseProjectTargetPayload(projectToken, config);
+    return {
+      ...target,
+      mode: last
+    };
+  }
+
+  const target = parseProjectTargetPayload(trimmed, config);
+  return {
+    ...target,
+    mode: null
+  };
 }
 
 function parsePermissionsPayload(payload, config) {
@@ -2458,6 +2490,14 @@ export class WhatsAppControllerBridge {
           label
         });
         return;
+      case "loopMode":
+        await this.handleLoopModeCommand({
+          phoneKey,
+          remoteJid,
+          payload: command.payload,
+          label
+        });
+        return;
       case "approvalDecision":
         await this.handleApprovalDecision(phoneKey, remoteJid, command.decision, command.payload);
         return;
@@ -2701,6 +2741,7 @@ export class WhatsAppControllerBridge {
         scopeType: "project",
         projectAlias: project.alias
       })}`,
+      `loop_mode: ${projectSession.loopMode ?? "off"}`,
       `permissions: ${permissionLevel}`,
       `voice_reply: ${formatVoiceReplySummary(voiceReply)}`,
       `voice_reply_provider: ${resolveConfiguredTtsProvider(config)}`,
@@ -3105,6 +3146,76 @@ export class WhatsAppControllerBridge {
         confirmationCode: code,
         activeProjectAlias: activeProject.alias
       })
+    );
+  }
+
+  async handleLoopModeCommand({ phoneKey, remoteJid, payload, label }) {
+    const config = this.configStore.data;
+    const activeProject = this.getActiveProject(phoneKey);
+    const parsed = parseLoopModePayload(payload, config);
+
+    if (parsed.targetType === "ambiguous") {
+      await this.sendReply(
+        remoteJid,
+        renderAmbiguousProjectSelectionMessage(payload, parsed.candidates)
+      );
+      return;
+    }
+
+    if (parsed.targetType === "unknown") {
+      await this.sendReply(
+        remoteJid,
+        `Unknown project "${String(payload).trim()}". Use /projects to inspect available aliases.`
+      );
+      return;
+    }
+
+    const project = resolveConfiguredProject(
+      config,
+      parsed.projectAlias ?? activeProject.alias
+    );
+    const { session } = this.getProjectSession(phoneKey, project.alias);
+
+    if (!parsed.mode) {
+      await this.sendReply(
+        remoteJid,
+        [
+          `Project: ${project.alias}`,
+          `Current loop mode: ${session.loopMode ?? "off"}`,
+          session.loopModePrompt ? `continue_prompt: ${session.loopModePrompt}` : null,
+          session.completionChecks?.length
+            ? `completion_checks: ${session.completionChecks.join(" | ")}`
+            : null,
+          "",
+          "Usage: /mode off|infinite|await|checks",
+          "Target another project with /mode <project> <mode>"
+        ]
+          .filter(Boolean)
+          .join("\n")
+      );
+      return;
+    }
+
+    await this.upsertProjectSession(phoneKey, project.alias, {
+      chatPatch: {
+        phoneKey,
+        remoteJid,
+        label
+      },
+      projectPatch: {
+        loopMode: parsed.mode,
+        awaitingReply: false
+      }
+    });
+
+    await this.sendReply(
+      remoteJid,
+      [
+        `Loop mode for project ${project.alias} is now ${parsed.mode}.`,
+        project.alias === activeProject.alias
+          ? "This applies to the current active project in this chat."
+          : `Your active project is still ${activeProject.alias}.`
+      ].join("\n")
     );
   }
 

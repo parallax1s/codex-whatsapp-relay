@@ -53,6 +53,12 @@ function normalizeQueuedPromptList(value) {
 export function defaultProjectSession() {
   return {
     threadId: null,
+    loopMode: "off",
+    loopModePrompt: null,
+    completionChecks: [],
+    awaitingReply: false,
+    lastTerminalRunId: null,
+    lastDecision: null,
     permissionLevel: null,
     pendingPermissionConfirmation: null,
     pendingApproval: null,
@@ -122,7 +128,10 @@ function normalizeProjectSession(value = {}) {
     ...defaultProjectSession(),
     ...value,
     lastThreadChoices: Array.isArray(value.lastThreadChoices) ? value.lastThreadChoices : [],
-    queuedPrompts: normalizeQueuedPromptList(value.queuedPrompts)
+    queuedPrompts: normalizeQueuedPromptList(value.queuedPrompts),
+    completionChecks: Array.isArray(value.completionChecks)
+      ? value.completionChecks.filter((item) => typeof item === "string" && item.trim())
+      : []
   };
 }
 

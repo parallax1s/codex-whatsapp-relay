@@ -171,3 +171,33 @@ test("ControllerStateStore persists queued prompts per project and btw scope", a
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test("ControllerStateStore persists loop mode state per project and defaults to off", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "controller-state-test-"));
+  const filePath = path.join(tempDir, "controller-state.json");
+
+  try {
+    const store = new ControllerStateStore(filePath);
+    await store.load();
+    await store.upsertSession("123", {
+      phoneKey: "123",
+      activeProject: "alpha-app",
+      projects: {
+        "alpha-app": {
+          loopMode: "checks",
+          loopModePrompt: "keep going until tests pass",
+          completionChecks: ["npm test"],
+          awaitingReply: true
+        }
+      }
+    });
+
+    const session = store.getSession("123");
+    assert.equal(session.projects["alpha-app"].loopMode, "checks");
+    assert.equal(session.projects["alpha-app"].loopModePrompt, "keep going until tests pass");
+    assert.deepEqual(session.projects["alpha-app"].completionChecks, ["npm test"]);
+    assert.equal(session.projects["alpha-app"].awaitingReply, true);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

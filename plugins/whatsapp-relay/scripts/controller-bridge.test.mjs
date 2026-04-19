@@ -90,6 +90,14 @@ test("parseIncomingCommand accepts shortcut aliases for admin commands", () => {
     type: "voiceReplySettings",
     payload: "on 2x"
   });
+  assert.deepEqual(parseIncomingCommand("/mode checks", true), {
+    type: "loopMode",
+    payload: "checks"
+  });
+  assert.deepEqual(parseIncomingCommand("/mode alpha-app infinite", true), {
+    type: "loopMode",
+    payload: "alpha-app infinite"
+  });
   assert.deepEqual(parseIncomingCommand("/a session", true), {
     type: "approvalDecision",
     decision: "accept",
@@ -701,6 +709,56 @@ test("handleVoiceReplyCommand updates active runs without requiring /stop", asyn
       replies[0],
       "Voice replies are now on for this chat at 2x. Active runs will use the new voice setting."
     );
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("handleLoopModeCommand persists project loop mode and reports the change", async () => {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "loop-mode-test-"));
+  const filePath = path.join(tempDir, "controller-state.json");
+
+  try {
+    const stateStore = new ControllerStateStore(filePath);
+    await stateStore.load();
+    await stateStore.upsertSession("123", {
+      phoneKey: "123",
+      activeProject: "alpha-app",
+      remoteJid: "123@s.whatsapp.net",
+      label: "Test User",
+      projects: {
+        "alpha-app": {
+          threadId: "thread-backend"
+        }
+      }
+    });
+
+    const bridge = new WhatsAppControllerBridge({
+      runtime: {},
+      configStore: {
+        data: {
+          defaultProject: "alpha-app",
+          permissionLevel: "workspace-write",
+          projects: [{ alias: "alpha-app", workspace: "/tmp/alpha-app" }]
+        }
+      },
+      stateStore
+    });
+
+    const replies = [];
+    bridge.sendReply = async (_remoteJid, text) => {
+      replies.push(text);
+    };
+
+    await bridge.handleLoopModeCommand({
+      phoneKey: "123",
+      remoteJid: "123@s.whatsapp.net",
+      payload: "checks",
+      label: "Test User"
+    });
+
+    assert.equal(stateStore.getSession("123").projects["alpha-app"].loopMode, "checks");
+    assert.match(replies[0], /Loop mode for project alpha-app is now checks/);
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
